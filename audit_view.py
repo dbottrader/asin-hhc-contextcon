@@ -58,12 +58,24 @@ def main() -> int:
     hits = bridge.context_search(args.datapack, args.claim)
     buckets = hits.get("results", hits) if isinstance(hits, dict) else {}
     memories = buckets.get("memory", []) if isinstance(buckets, dict) else []
+    # The checkable assertions live on the verified fact cards. If the
+    # claim search's top hits are discussion about the claim (claims,
+    # traces, chatter) rather than the card itself, run a second,
+    # narrower search so the card is in the pool before judging.
+    if not any("[fact-card id=" in m.get("memory", "") for m in memories):
+        hits2 = bridge.context_search(args.datapack, "fact card " + args.claim)
+        buckets2 = hits2.get("results", hits2) if isinstance(hits2, dict) else {}
+        extra = buckets2.get("memory", []) if isinstance(buckets2, dict) else []
+        seen = {m.get("memory", "") for m in memories}
+        memories = memories + [m for m in extra if m.get("memory", "") not in seen]
     print(f"MEKO TRAIL — {len(memories)} memory hit(s):")
     memory_text = ""
     for m in memories[:5]:
         text = m.get("memory", "")
-        memory_text += text + "\n"
         print(f"  · score {m.get('score', '?')} [{m.get('agent_id', '?')}] {text.splitlines()[0][:110]}")
+    # Assertion checks run over the fact cards first, then everything.
+    cards = [m.get("memory", "") for m in memories if "[fact-card id=" in m.get("memory", "")]
+    memory_text = "\n".join(cards + [m.get("memory", "") for m in memories])
 
     traces = []
     thits = bridge.memory_search(args.datapack, "Decision trace verdict")
@@ -100,7 +112,7 @@ def main() -> int:
         return 1
     # No explicit ids in the hits: cross-check the card's structured
     # assertion (N escrows funded at P HHC each) against the ledger.
-    am = re.search(r"(\d+|two|three|four) escrows? were funded at ([0-9.]+) HHC each", memory_text)
+    am = re.search(r"(\d+|two|three|four) escrows? (?:were )?funded at ([0-9.]+) HHC each", memory_text)
     if am:
         words = {"two": 2, "three": 3, "four": 4}
         want_n = int(am.group(1)) if am.group(1).isdigit() else words[am.group(1)]
