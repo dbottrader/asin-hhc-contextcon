@@ -88,6 +88,33 @@ MEKO_API_KEY=... python3 demo.py --datapack asin-hhc-shared
   logged as decision traces in the datapack — the audit trail is itself
   part of the shared context.
 
+## Receipt Reader API (`truth_api.py`)
+
+The audit view as a product: POST a claim, get a verdict with both trails.
+
+```bash
+MEKO_VIA_CONNECTOR=1 python3 truth_api.py   # :8320 (TRUTH_API_PORT to change)
+curl -X POST localhost:8320/verify -d '{"claim": "Quest 001 escrows funded settlement"}'
+# -> {"verdict": "AGREE", "assertion": {"escrows_funded_at": 5.0, "count_claimed": 2,
+#      "ledger_funded_entries": [223, 796, 797]}, "ledger_entries_scanned": 800, ...}
+curl -X POST localhost:8320/verify -d '{"claim": "Quest 001 escrows were claimed and paid out"}'
+# -> {"verdict": "DISAGREE", "assertion": {"polarity": "claim says escrows were claimed
+#      and paid out; the verified record says they received no claims"}, ...}
+```
+
+Verdicts: `AGREE` when the signed ledger backs the record's checkable
+assertion, `DISAGREE` when it contradicts it (including claim/record
+polarity), `NO_CHECKABLE_ASSERTION` when the claim carries nothing the
+record can settle. Stdlib only; runs anywhere the datapack and a ledger
+are reachable.
+
+**Index v2 note:** `register_cards2.py` rebuilds the fact-card index by
+resolving each card's live memory id through search and *verifying it by
+fetching it back* before publishing. Index v1 trusted `memory_add`'s
+returned ids; several silently stopped resolving (server-side
+dedup/merge), which is exactly the failure mode this project exists to
+catch — memory, even ours, is not believed until it is re-fetched.
+
 ## Layout
 
 - `meko_bridge/client.py` — MCP JSON-RPC client + datapack wrappers
