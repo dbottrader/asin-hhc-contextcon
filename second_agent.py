@@ -43,16 +43,106 @@ def main() -> int:
         print("bridge unplugged (set MEKO_VIA_CONNECTOR=1 or MEKO_API_KEY)")
         return 2
 
-    hits = bridge.context_search(args.datapack, args.question)
-    buckets = hits.get("results", hits) if isinstance(hits, dict) else {}
-    memories = buckets.get("memory", []) if isinstance(buckets, dict) else []
+    # Retrieval design: the local facts.json is the card catalog — it is
+    # used to decide WHICH cards to fetch, never to answer from. Rank the
+    # catalog locally (IDF-weighted overlap + a bonus for the definitional
+    # card), fetch the top candidates' memories from the datapack by
+    # their footer ids, and let the hash check below decide which one is
+    # believed. Search ranking inside a growing datapack drifts; the
+    # catalog + hash check does not.
+    import math
+    STOP = {"what", "when", "did", "does", "is", "are", "the", "and",
+            "who", "how", "why", "can", "was", "were", "it", "in", "on",
+            "of", "a", "an", "that", "this", "with", "for"}
+    qtokens = {t for t in re.findall(r"[a-z0-9]+", args.question.lower())
+               if len(t) >= 3 and t not in STOP}
+    catalog = json.load(open(FACTS_JSON))["cards"]
+    df = {}
+    for c in catalog:
+        for t in set(re.findall(r"[a-z0-9]+", c["fact"].lower())):
+            df[t] = df.get(t, 0) + 1
+    n = max(len(catalog), 1)
+
+    def rank(c):
+        btoks = set(re.findall(r"[a-z0-9]+", c["fact"].lower()))
+        s = sum(math.log(n / df[t]) for t in qtokens & btoks if df.get(t))
+        first = next((t for t in re.findall(r"[a-z0-9]+", c["fact"].lower()) if len(t) >= 3), "")
+        if first in qtokens or c["id"] in qtokens:
+            s += 2.0
+        return s
+
+    candidates = [c["id"] for c in sorted(catalog, key=lambda c: -rank(c))[:3] if rank(c) > 0]
+
+    # Fetch by index, not by search ranking: the index memory maps card
+    # id -> memory UUID (written by register_cards.py). Search ranking
+    # drifts as a datapack grows; the index does not.
+    index = {}
+    try:
+        _cid = bridge.ensure_conversation(args.datapack)
+        for _page in (1, 2, 3):
+            _out = bridge.tool_json("memory_get_all", {
+                "conversation_id": _cid, "datapack_id": args.datapack,
+                "agent_id": "ace", "page": _page})
+            for _r in _out.get("memories", []) if isinstance(_out, dict) else []:
+                _t = _r.get("data", "") or _r.get("memory", "")
+                if _t.startswith("Fact card index"):
+                    index = dict(re.findall(r"(\S+)=([0-9a-f-]{36})", _t))
+                    break
+            if index:
+                break
+    except Exception:
+        pass
+    if not index:
+        res = bridge.memory_search(args.datapack, "Fact card index")
+        rows = res.get("results", res) if isinstance(res, dict) else res
+        if isinstance(rows, dict):
+            rows = rows.get("memory", []) or rows.get("memories", [])
+        for m in rows or []:
+            text = m.get("memory", "") or m.get("data", "")
+            if text.startswith("Fact card index"):
+                index = dict(re.findall(r"(\S+)=([0-9a-f-]{36})", text))
+                break
+
+    def text_of(obj):
+        if isinstance(obj, dict):
+            for k in ("memory", "data", "text", "content"):
+                if isinstance(obj.get(k), str) and obj[k]:
+                    return obj[k]
+            for v in obj.values():
+                t = text_of(v)
+                if t:
+                    return t
+        if isinstance(obj, list):
+            for v in obj:
+                t = text_of(v)
+                if t:
+                    return t
+        return ""
+
     card_hit = None
-    for m in memories:
-        text = m.get("memory", "")
+    cid_conv = bridge.ensure_conversation(args.datapack)
+    for cand in candidates:
+        uuid = index.get(cand)
+        if not uuid:
+            continue
+        got = bridge.tool_json("memory_get_by_id", {
+            "conversation_id": cid_conv, "datapack_id": args.datapack,
+            "memory_id": uuid})
+        text = text_of(got)
         fm = FOOTER.search(text)
-        if fm:
-            card_hit = (m, text, fm)
+        if fm and fm.group(1) == cand:
+            card_hit = ({"id": uuid}, text, fm)
             break
+    if not card_hit:
+        # Fallback: whatever fact card the general search surfaces.
+        hits = bridge.context_search(args.datapack, args.question)
+        buckets = hits.get("results", hits) if isinstance(hits, dict) else {}
+        for m in buckets.get("memory", []) if isinstance(buckets, dict) else []:
+            text = m.get("memory", "") or m.get("data", "")
+            fm = FOOTER.search(text)
+            if fm:
+                card_hit = (m, text, fm)
+                break
     if not card_hit:
         print("no fact card in shared memory answers that — I don't know.")
         return 0
